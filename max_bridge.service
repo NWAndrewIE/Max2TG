@@ -1,0 +1,39 @@
+# systemd unit для автозапуска моста на VPS.
+#
+#   sudo cp max_bridge.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now max_bridge
+#   journalctl -u max_bridge -f
+#
+# ВАЖНО: перед первым запуском сервиса пройди вход в MAX вручную (см. README),
+# иначе сервис завершится с кодом 2 и перезапускаться не будет.
+
+[Unit]
+Description=MAX → Telegram Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/max_bridge
+ExecStart=/home/YOUR_USER/max_bridge/.venv/bin/python main.py
+# .env читает сам скрипт (python-dotenv) из WorkingDirectory
+
+Restart=on-failure
+RestartSec=10
+# Код 2 = ошибка конфигурации или нет сессии MAX: перезапуск бессмысленен
+RestartPreventExitStatus=2
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# В .env и cache/ лежат токены — закрываем лишнее
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/YOUR_USER/max_bridge
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

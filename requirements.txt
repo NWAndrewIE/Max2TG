@@ -1,0 +1,5 @@
+# pymax 2.x — другой API, чем 1.x (MaxClient/SocketMaxClient удалены). Проверено на 2.5.0.
+maxapi-python>=2.5,<3
+python-telegram-bot>=22.0,<23
+httpx[socks]>=0.27          # SOCKS5-прокси для Telegram (опционально)
+python-dotenv>=1.0
