@@ -28,6 +28,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -334,6 +335,13 @@ _VIDEO_TYPES = {
 _FILE_TYPES = {"file", "document", "fileattachment", "fileattach"}
 
 
+def _format_source_time(ts: int | None) -> str | None:
+    if not ts:
+        return None
+    seconds = ts / 1000.0 if ts > 1_000_000_000_000 else float(ts)
+    return datetime.fromtimestamp(seconds).astimezone().strftime("%d.%m.%Y %H:%M:%S")
+
+
 class Bridge:
     def __init__(self, cfg: Config, store: ReplyStore) -> None:
         self.cfg = cfg
@@ -343,6 +351,18 @@ class Bridge:
         self._users: dict[int, str] = {}
         self._chats: dict[int, str] = {}
         self._max_down = False
+        self._sync_lock = asyncio.Lock()
+        self._seen_messages: dict[tuple[int, int], None] = {}
+
+    def _remember_message(self, chat_id: int, msg_id: int) -> bool:
+        """Возвращает False, если сообщение уже обработано, иначе запоминает его."""
+        key = (chat_id, msg_id)
+        if key in self._seen_messages:
+            return False
+        self._seen_messages[key] = None
+        if len(self._seen_messages) > 5000:
+            self._seen_messages.pop(next(iter(self._seen_messages)))
+        return True
 
     # ── Telegram: отправка с повторами ───────────────────────────────────────
     async def _tg_call(self, call: Callable[[], Awaitable[Any]]):
@@ -565,6 +585,11 @@ class Bridge:
 
     # ── MAX → Telegram ───────────────────────────────────────────────────────
     async def on_max_message(self, message: Message, client: BaseClient) -> None:
+        await self._forward_message(message, client, include_date=False)
+
+    async def _forward_message(
+        self, message: Message, client: BaseClient, *, include_date: bool = False
+    ) -> None:
         if message.chat_id is None:
             return
         if self.cfg.chat_filter and message.chat_id not in self.cfg.chat_filter:
@@ -576,6 +601,9 @@ class Bridge:
         if not self.cfg.forward_own and me and message.sender == me.contact.id:
             return
 
+        if not self._remember_message(message.chat_id, message.id):
+            return
+
         sender = await self._sender_name(client, message.sender)
         title, is_dialog = await self._chat_title(client, message.chat_id)
 
@@ -583,6 +611,11 @@ class Bridge:
             header = f"👤 <b>{html.escape(sender)}</b>"
         else:
             header = f"👥 <b>{html.escape(title)}</b> · {html.escape(sender)}"
+
+        if include_date:
+            src_date = _format_source_time(getattr(message, "time", None))
+            if src_date:
+                header = f"{header}\n🕒 <i>{html.escape(src_date)}</i>"
 
         documents, audios, attach_lines = await self._collect_attaches(client, message)
 
@@ -675,6 +708,68 @@ class Bridge:
         if self._max_down:
             self._max_down = False
             await self.tg_send("✅ MAX: соединение восстановлено")
+        await self.sync_unread_messages(client)
+
+    async def sync_unread_messages(self, client: BaseClient) -> None:
+        """Проверяет чаты на непрочитанные сообщения при старте/реконнекте,
+        пересылает их в Telegram с датой источника и отмечает чаты прочитанными."""
+        async with self._sync_lock:
+            try:
+                chats = await client.fetch_chats()
+            except Exception as e:
+                log.warning("Не удалось получить список чатов MAX при синхронизации: %s", e)
+                chats = []
+
+            chats_by_id: dict[int, Any] = {c.id: c for c in (client.chats or [])}
+            for c in chats:
+                chats_by_id[c.id] = c
+
+            for chat in chats_by_id.values():
+                if self.cfg.chat_filter and chat.id not in self.cfg.chat_filter:
+                    continue
+                unread = getattr(chat, "new_messages", 0) or 0
+                if unread <= 0:
+                    continue
+
+                log.info("Чат %s: найдено %d непрочитанных сообщений", chat.id, unread)
+                try:
+                    history = await client.fetch_history(
+                        chat_id=chat.id,
+                        backward=min(unread, 100),
+                    )
+                except Exception as e:
+                    log.warning("Не удалось загрузить историю чата %s: %s", chat.id, e)
+                    history = []
+
+                if not history and getattr(chat, "last_message", None) is not None:
+                    history = [chat.last_message]
+
+                if not history:
+                    continue
+
+                for msg in history:
+                    if msg.chat_id is None:
+                        msg.chat_id = chat.id
+
+                history.sort(key=lambda m: (getattr(m, "time", 0) or 0, m.id))
+                to_forward = history[-unread:]
+
+                for msg in to_forward:
+                    try:
+                        await self._forward_message(msg, client, include_date=True)
+                    except Exception:
+                        log.exception(
+                            "Ошибка при пересылке непрочитанного сообщения chat=%s msg=%s",
+                            chat.id,
+                            msg.id,
+                        )
+
+                latest_msg = history[-1]
+                try:
+                    await client.read_message(message_id=latest_msg.id, chat_id=chat.id)
+                    log.info("Чат %s отмечен как прочитанный (msg=%s)", chat.id, latest_msg.id)
+                except Exception as e:
+                    log.warning("Не удалось отметить чат %s как прочитанный: %s", chat.id, e)
 
     async def on_max_disconnect(self, exc: Exception, reconnect: bool, delay: float) -> None:
         log.warning("MAX: соединение потеряно: %r (reconnect=%s, через %.0fс)", exc, reconnect, delay)
